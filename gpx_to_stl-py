@@ -1,0 +1,538 @@
+import argparse
+import sys
+import gpxpy
+import gpxpy.gpx
+import numpy as np
+from stl import mesh
+import elevation
+from PIL import Image, ImageDraw
+import os
+import math
+
+def load_gpx(gpx_file_path):
+    """
+    Loads and parses the GPX file.
+    Extracts track points (latitude, longitude, elevation).
+    """
+    print(f"Loading GPX file: {gpx_file_path}")
+    points = []
+    try:
+        with open(gpx_file_path, 'r') as gpx_file:
+            gpx = gpxpy.parse(gpx_file)
+
+        for track in gpx.tracks:
+            for segment in track.segments:
+                for point in segment.points:
+                    points.append({'lat': point.latitude, 'lon': point.longitude, 'ele': point.elevation})
+
+        if not points:
+            print("Warning: No points found in GPX file.")
+        return points
+    except Exception as e:
+        print(f"Error loading GPX file {gpx_file_path}: {e}")
+        sys.exit(1)
+
+def calculate_bounding_box(gpx_points, x_offset_deg, y_offset_deg):
+    """
+    Calculates the bounding box (min_lon, min_lat, max_lon, max_lat)
+    for the heightmap download based on GPX points and offsets in degrees.
+    """
+    if not gpx_points:
+        print("Error: GPX points are required to calculate bounding box.")
+        sys.exit(1)
+
+    min_lat = min(p['lat'] for p in gpx_points) - y_offset_deg
+    max_lat = max(p['lat'] for p in gpx_points) + y_offset_deg
+    min_lon = min(p['lon'] for p in gpx_points) - x_offset_deg
+    max_lon = max(p['lon'] for p in gpx_points) + x_offset_deg
+
+    print(f"Calculated bounding box (W,S,E,N): {min_lon}, {min_lat}, {max_lon}, {max_lat}")
+    return (min_lon, min_lat, max_lon, max_lat) # West, South, East, North
+
+def download_heightmap(bounds, output_path="heightmap.tif"):
+    """
+    Downloads heightmap data (SRTM1 DEM) for the given bounds.
+    Saves it as a GeoTIFF file.
+    """
+
+    # Ensure output_path is absolute
+    abs_output_path = os.path.abspath(output_path)
+    output_dir = os.path.dirname(abs_output_path)
+
+    print(f"Downloading heightmap for bounds: {bounds} to {abs_output_path}")
+    try:
+        # Ensure the output directory exists
+        if output_dir:
+            os.makedirs(output_dir, exist_ok=True)
+
+        elevation.clip(bounds=bounds, output=abs_output_path, product='SRTM1') # SRTM1 for 30m resolution
+        elevation.clean() # Clean cache
+        print(f"Heightmap downloaded to {abs_output_path}")
+        return abs_output_path
+    except Exception as e:
+        print(f"Error downloading heightmap: {e}")
+        if isinstance(e, FileNotFoundError) and hasattr(e, 'filename') and e.filename == '':
+            print("This specific error (FileNotFoundError for an empty path) might indicate an issue with the 'elevation' library's external command execution, possibly related to finding GDAL tools.")
+            print("Please ensure GDAL (version 2.1 or newer) is correctly installed and accessible in your system's PATH.")
+        elif "bounds" in str(e).lower():
+             print("This might be due to the requested area being too large or over the ocean.")
+        sys.exit(1)
+
+def process_heightmap(heightmap_path, z_scale):
+    """
+    Processes the heightmap: reads data, applies Z-scaling.
+    Returns a 2D numpy array of scaled elevation data, and the original image affine transform.
+    """
+    print(f"Processing heightmap: {heightmap_path} with z_scale: {z_scale}")
+    try:
+        img = Image.open(heightmap_path)
+        height_data = np.array(img)
+
+        # Handle potential NoData values if they are present and negative
+        # SRTM data typically uses -32768 for voids/no-data.
+        # For simplicity, we'll replace with 0 or the min of actual data if available.
+        # A more robust solution might involve interpolation.
+        no_data_value = -32768
+        if np.any(height_data == no_data_value):
+            print(f"Found NoData values ({no_data_value}) in heightmap. Replacing with 0.")
+            height_data[height_data == no_data_value] = 0 # Or use np.nan and then interpolate
+
+        height_data_scaled = height_data.astype(np.float32) * z_scale
+
+        # Get geotransform for coordinate conversion if needed (not directly used by numpy-stl but good for reference)
+        # Pillow's Image object doesn't directly store full geo-referencing from a GeoTIFF in an easily accessible way for this.
+        # The `elevation` library downloads a GeoTIFF. For full geo-referencing, one might use `rasterio`.
+        # For this script, we'll rely on the pixel dimensions and the known bounds for track embossing.
+        print(f"Heightmap processed. Shape: {height_data_scaled.shape}")
+        return height_data_scaled, img.size # width, height
+
+    except FileNotFoundError:
+        print(f"Error: Heightmap file not found at {heightmap_path}. Make sure download was successful.")
+        sys.exit(1)
+    except Exception as e:
+        print(f"Error processing heightmap {heightmap_path}: {e}")
+        sys.exit(1)
+
+def latlon_to_pixel(lat, lon, bounds, width, height):
+    """
+    Converts latitude/longitude to pixel coordinates within the heightmap.
+    Bounds: (min_lon, min_lat, max_lon, max_lat)
+    """
+    min_lon, min_lat, max_lon, max_lat = bounds
+    # Ensure lat/lon are within bounds to avoid division by zero or out-of-range pixels
+    if max_lon == min_lon or max_lat == min_lat:
+        print("Error: Bounding box has zero width or height.")
+        return None, None
+
+    x_px = int(((lon - min_lon) / (max_lon - min_lon)) * width)
+    y_px = int(((max_lat - lat) / (max_lat - min_lat)) * height) # Y is inverted (0 at top)
+
+    # Clamp to image dimensions
+    x_px = max(0, min(x_px, width - 1))
+    y_px = max(0, min(y_px, height - 1))
+    return x_px, y_px
+
+def calculate_meters_per_pixel(bounds, width, height):
+    """
+    Calculates the approximate real-world size (in meters) of each pixel in the heightmap.
+
+    Args:
+        bounds: (min_lon, min_lat, max_lon, max_lat) tuple
+        width: Width of the heightmap in pixels
+        height: Height of the heightmap in pixels
+
+    Returns:
+        (meters_per_pixel_x, meters_per_pixel_y): The approximate real-world size of each pixel
+    """
+    min_lon, min_lat, max_lon, max_lat = bounds
+
+    # Calculate the center latitude for the Haversine formula
+    center_lat_rad = math.radians((min_lat + max_lat) / 2)
+
+    # Earth's radius in meters
+    earth_radius = 6371000  # 6,371 km in meters
+
+    # Calculate meters per degree longitude at the given latitude
+    meters_per_degree_lon = earth_radius * math.cos(center_lat_rad) * math.pi / 180
+
+    # Meters per degree latitude is roughly constant (~111,320 meters per degree)
+    meters_per_degree_lat = earth_radius * math.pi / 180
+
+    # Calculate meters per pixel
+    lon_span_degrees = max_lon - min_lon
+    lat_span_degrees = max_lat - min_lat
+
+    meters_per_pixel_x = (lon_span_degrees * meters_per_degree_lon) / width
+    meters_per_pixel_y = (lat_span_degrees * meters_per_degree_lat) / height
+
+    print(f"Calculated meters per pixel: X: {meters_per_pixel_x:.2f}m, Y: {meters_per_pixel_y:.2f}m")
+
+    return meters_per_pixel_x, meters_per_pixel_y
+
+def emboss_track(heightmap_data, gpx_points, bounds, img_size, z_depth, stroke_size_px):
+    """
+    Embosses the GPX track onto the heightmap data.
+    Modifies heightmap_data in place.
+    img_size: (width, height) of the heightmap image.
+    stroke_size_px: stroke size in pixels.
+    z_depth: depth to emboss/engrave, added to existing elevation.
+    """
+    print(f"Embossing track with z_depth: {z_depth}, stroke_size_px: {stroke_size_px}")
+    if not gpx_points:
+        print("No GPX points to emboss.")
+        return heightmap_data
+
+    width, height = img_size
+
+    # Create a temporary 2D array (mask) to draw the track on
+    # This helps manage the stroke thickness more easily
+    track_mask = np.zeros(heightmap_data.shape, dtype=bool)
+
+    for i in range(len(gpx_points) - 1):
+        p1 = gpx_points[i]
+        p2 = gpx_points[i+1]
+
+        x1_px, y1_px = latlon_to_pixel(p1['lat'], p1['lon'], bounds, width, height)
+        x2_px, y2_px = latlon_to_pixel(p2['lat'], p2['lon'], bounds, width, height)
+
+        if x1_px is None or x2_px is None:
+            print(f"Skipping segment due to coordinate conversion error: {p1} to {p2}")
+            continue
+
+        # Use PIL to draw a line with thickness on the mask
+        # This is a bit indirect but leverages PIL's line drawing.
+        # A more direct numpy approach would involve iterating along the line (e.g., Bresenham)
+        # and then expanding for stroke, which can be complex.
+
+        # Create a temporary image for drawing the line segment
+        temp_img = Image.new('L', (width, height), 0) # 'L' for 8-bit pixels, black and white
+        draw = ImageDraw.Draw(temp_img)
+        draw.line([(x1_px, y1_px), (x2_px, y2_px)], fill=1, width=stroke_size_px) # fill=1 to mark pixels
+
+        # Update the main track_mask
+        segment_mask = np.array(temp_img).astype(bool)
+        track_mask = np.logical_or(track_mask, segment_mask)
+
+    # Apply the z_depth to the heightmap where the track_mask is true
+    heightmap_data[track_mask] += z_depth
+    print("Track embossing complete.")
+    return heightmap_data
+
+
+def create_stl_from_heightmap(heightmap_data, output_stl_path, xy_scale, base_thickness, meters_per_pixel_x=None, meters_per_pixel_y=None):
+    """
+    Creates a solid STL model from the (processed and embossed) heightmap data,
+    including a base of specified thickness.
+    xy_scale: model units per real-world meter, applied to pixel dimensions.
+    base_thickness: thickness of the base under the lowest terrain point.
+    meters_per_pixel_x: real-world meters per pixel in X direction (optional).
+    meters_per_pixel_y: real-world meters per pixel in Y direction (optional).
+    """
+    if meters_per_pixel_x is None:
+        meters_per_pixel_x = 30.0  # Default SRTM1 resolution (approximation)
+    if meters_per_pixel_y is None:
+        meters_per_pixel_y = 30.0  # Default SRTM1 resolution (approximation)
+
+    print(f"Creating solid STL model: {output_stl_path}")
+    print(f"  xy_scale: {xy_scale} model units per real-world meter")
+    print(f"  meters_per_pixel: X={meters_per_pixel_x:.2f}m, Y={meters_per_pixel_y:.2f}m")
+    print(f"  base_thickness: {base_thickness} model units")
+
+    nrows, ncols = heightmap_data.shape
+    if nrows <= 1 or ncols <= 1:
+        print("Error: Heightmap data has insufficient dimensions to create STL.")
+        sys.exit(1)
+
+    min_elevation = np.min(heightmap_data)
+
+    # Create top and bottom vertices
+    vertices_top = np.zeros((nrows, ncols, 3))
+    vertices_bottom = np.zeros((nrows, ncols, 3))
+
+    for r in range(nrows):
+        for c in range(ncols):
+            # Scale x and y coordinates using real-world meter sizes and xy_scale (model units per meter)
+            x_coord = c * meters_per_pixel_x * xy_scale
+            y_coord = (nrows - 1 - r) * meters_per_pixel_y * xy_scale # Y inverted for typical cartesian
+
+            # Z coordinate already has z_scale applied in process_heightmap
+            z_top = (heightmap_data[r, c] - min_elevation) + base_thickness
+
+            vertices_top[r, c] = [x_coord, y_coord, z_top]
+            vertices_bottom[r, c] = [x_coord, y_coord, 0] # Bottom surface at Z=0
+
+    # Check for non-finite values before proceeding
+    if not np.all(np.isfinite(vertices_top)):
+        num_non_finite_top = np.sum(~np.isfinite(vertices_top))
+        print(f"Error: Non-finite values (NaN or Inf) found in top surface vertex data ({num_non_finite_top} instances).")
+        print("This can be caused by excessively large scale factors (xy_scale, z_scale), leading to coordinate overflow, or issues with the input heightmap data.")
+        print("Please check your scale parameters and ensure they are appropriate for 'model units per real-world meter'.")
+        sys.exit(1)
+
+    # Bottom vertices X,Y are same as top, Z is 0. If top X,Y are bad, bottom will be too.
+    # No separate check for vertices_bottom needed if vertices_top is validated for X,Y,Z and Z for bottom is fixed 0.
+
+    all_faces = []
+
+    # 1. Top surface faces (normals point up, +Z)
+    for r in range(nrows - 1):
+        for c in range(ncols - 1):
+            v0 = vertices_top[r, c]         # Top-left
+            v1 = vertices_top[r, c + 1]     # Top-right
+            v2 = vertices_top[r + 1, c]     # Bottom-left
+            v3 = vertices_top[r + 1, c + 1] # Bottom-right
+            all_faces.append([v0, v2, v1]) # Triangle 1
+            all_faces.append([v2, v3, v1]) # Triangle 2
+
+    # 2. Bottom surface faces (normals point down, -Z)
+    for r in range(nrows - 1):
+        for c in range(ncols - 1):
+            v0 = vertices_bottom[r, c]         # Top-left on bottom plane
+            v1 = vertices_bottom[r, c + 1]     # Top-right on bottom plane
+            v2 = vertices_bottom[r + 1, c]     # Bottom-left on bottom plane
+            v3 = vertices_bottom[r + 1, c + 1] # Bottom-right on bottom plane
+            all_faces.append([v0, v1, v2]) # Mirrored Triangle 1 for downward normal
+            all_faces.append([v2, v1, v3]) # Mirrored Triangle 2 for downward normal
+
+    # 3. Side wall faces
+    # Front Edge (min Y, r = nrows-1). Normal: +Y
+    for c in range(ncols - 1):
+        v_tl = vertices_top[nrows - 1, c]
+        v_tr = vertices_top[nrows - 1, c + 1]
+        v_bl = vertices_bottom[nrows - 1, c]
+        v_br = vertices_bottom[nrows - 1, c + 1]
+        all_faces.append([v_tl, v_tr, v_bl])
+        all_faces.append([v_tr, v_br, v_bl])
+
+    # Back Edge (max Y, r = 0). Normal: -Y
+    for c in range(ncols - 1):
+        v_tl = vertices_top[0, c]
+        v_tr = vertices_top[0, c + 1]
+        v_bl = vertices_bottom[0, c]
+        v_br = vertices_bottom[0, c + 1]
+        all_faces.append([v_tr, v_tl, v_br]) # Order for -Y normal
+        all_faces.append([v_tl, v_bl, v_br]) # Order for -Y normal
+
+    # Left Edge (min X, c = 0). Normal: -X
+    for r in range(nrows - 1):
+        p_top_curr = vertices_top[r, 0]
+        p_top_next = vertices_top[r + 1, 0] # r+1 means lower Y in image, but same X
+        p_bot_curr = vertices_bottom[r, 0]
+        p_bot_next = vertices_bottom[r + 1, 0]
+        all_faces.append([p_top_next, p_top_curr, p_bot_next]) # Order for -X normal
+        all_faces.append([p_top_curr, p_bot_curr, p_bot_next]) # Order for -X normal
+
+    # Right Edge (max X, c = ncols-1). Normal: +X
+    for r in range(nrows - 1):
+        p_top_curr = vertices_top[r, ncols - 1]
+        p_top_next = vertices_top[r + 1, ncols - 1]
+        p_bot_curr = vertices_bottom[r, ncols - 1]
+        p_bot_next = vertices_bottom[r + 1, ncols - 1]
+        all_faces.append([p_top_curr, p_top_next, p_bot_curr]) # Order for +X normal
+        all_faces.append([p_top_next, p_bot_next, p_bot_curr]) # Order for +X normal
+
+    if not all_faces:
+        print("Error: No faces generated for STL. Check heightmap data and dimensions.")
+        sys.exit(1)
+
+    # Create the mesh
+    faces_array = np.array(all_faces)
+    mesh_object_data = np.zeros(faces_array.shape[0], dtype=mesh.Mesh.dtype)
+    mesh_object_data['vectors'] = faces_array
+    solid_mesh = mesh.Mesh(mesh_object_data, remove_empty_areas=False) # Added remove_empty_areas=False for robustness
+
+    try:
+        solid_mesh.save(output_stl_path)
+        print(f"Solid STL file saved to {output_stl_path}")
+    except Exception as e:
+        print(f"Error saving STL file {output_stl_path}: {e}")
+        sys.exit(1)
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Create 3D STL models from GPX tracks and heightmaps. This tool takes a GPX file, downloads relevant elevation data, and generates a 3D printable STL file representing the terrain with the GPX track embossed or engraved onto it.",
+        formatter_class=argparse.RawTextHelpFormatter  # Allows for better formatting of help messages
+    )
+    parser.add_argument("gpx_file", help="Path to the GPX file containing the track data (e.g., my_hike.gpx).")
+    parser.add_argument("output_stl", help="Path to save the output STL file (e.g., my_hike_model.stl).")
+
+    # Default scale is approximately 1/30 (0.03333...) model units per real-world meter
+    # This means that 30 real-world meters will be represented as 1 model unit (e.g., 1mm if your slicer unit is mm)
+    default_scale = .027
+
+    parser.add_argument("--xy_scale", type=float, default=default_scale,
+                        help=f"XY scaling factor in model units per real-world meter. Default: {default_scale:.6f}\\n"
+                             "This scales the real-world geographic distance (in meters) to model units.\\n"
+                             "Example: If xy_scale=0.1, then 1 real-world meter becomes 0.1 model units:\\n"
+                             "  - A typical SRTM1 heightmap pixel represents about 30m of real-world distance.\\n"
+                             "  - With xy_scale=0.1, each 30m pixel will become 3 model units (e.g., 3mm).\\n"
+                             "  - To make a 10km (10,000m) wide track fit into 10cm (100mm) in your model:\\n"
+                             "    xy_scale = 100mm / 10,000m = 0.01 model units per meter.\\n"
+                             "The xy_scale value behaves identically to z_scale but is applied to horizontal distances.")
+    parser.add_argument("--z_scale", type=float, default=default_scale,
+                        help=f"Z scaling factor in model units per real-world meter. Default: {default_scale:.6f}\\n"
+                             "This scales the real-world elevation (in meters) to model units.\\n"
+                             "Example: If z_scale=0.1, then 1 real-world meter of elevation becomes 0.1 model units:\\n"
+                             "  - A mountain 1000m high would become 100 model units (e.g., 100mm) tall.\\n"
+                             "  - To create a 2x vertical exaggeration, set z_scale to 2 * xy_scale.\\n"
+                             "  - For a 1:1 representation of real-world proportions, keep xy_scale and z_scale equal.\\n"
+                             "The z_scale value behaves identically to xy_scale but is applied to elevation data.")
+    parser.add_argument("--x_offset_deg", type=float, default=0.01,
+                        help="X-offset (longitude degrees) for padding the bounding box around the GPX track. Default: 0.01 degrees.\\n"
+                             "Approximately 1.11km at the equator, less at higher latitudes.")
+    parser.add_argument("--y_offset_deg", type=float, default=0.01,
+                        help="Y-offset (latitude degrees) for padding the bounding box around the GPX track. Default: 0.01 degrees.\\n"
+                             "Approximately 1.11km.")
+    parser.add_argument("--z_depth", type=float, default=-10.0,
+                        help="Z-depth for embossing/engraving the GPX track, in scaled elevation units. Added to the heightmap. Default: -10.0 (engraves).\\n"
+                             "Positive values will raise the track (emboss), negative values will lower it (engrave).\\n"
+                             "This value is in the same units as the (z_scale * elevation) data.")
+    parser.add_argument("--stroke_size_px", type=int, default=4,
+                        help="Stroke size (in pixels) for drawing the GPX track on the heightmap before embossing/engraving. Default: 3 pixels.")
+    parser.add_argument("--heightmap_file", default=None,
+                        help="Path to save or use a pre-downloaded heightmap GeoTIFF file. Default: <gpx_filename_base>_heightmap.tif.")
+    parser.add_argument("--force_download_heightmap", action="store_true",
+                        help="Force download of the heightmap even if the specified heightmap_file already exists.")
+    parser.add_argument("--base_thickness", type=float, default=2.0,
+                        help="Base component for the model's thickness, in model units. Default: 5.0 units.\\\\n"
+                             "By default, the final effective base thickness will be this value PLUS an amount derived from the GPX track's minimum elevation: (minimum_gpx_elevation_meters * z_scale).\\\\n"
+                             "This ensures the model is solid and accounts for the track's starting altitude. The units are consistent with (z_scale * elevation).\\\\n"
+                             "Use --force_absolute_base_thickness to use this value directly, ignoring GPX altitude.")
+    parser.add_argument("--force_absolute_base_thickness", action="store_true",
+                        help="If set, use the --base_thickness value directly, ignoring the GPX track's minimum elevation adjustment. Default: False.")
+    parser.add_argument("--resolution_factor", type=float, default=5.0,
+                        help="Factor by which to increase the resolution of the heightmap. Default: 1.0 (no change).\\n"
+                             "A value of 2 will double the resolution in each dimension (4x total vertices).\\n"
+                             "This can significantly increase processing time and file size.")
+
+    args = parser.parse_args()
+
+    print(f"Starting STL generation process with arguments: {args}")
+
+    # Determine the heightmap path
+    if args.heightmap_file:
+        heightmap_target_path = args.heightmap_file
+        print(f"Using user-specified heightmap path: {heightmap_target_path}")
+    else:
+        gpx_base_name = os.path.splitext(os.path.basename(args.gpx_file))[0]
+        heightmap_target_path = f"{gpx_base_name}_heightmap.tif"
+        print(f"Defaulting heightmap path to: {heightmap_target_path}")
+
+    # 1. Load GPX
+    gpx_points = load_gpx(args.gpx_file) # Changed from gpx_points_original
+    if not gpx_points:
+        print("Error: No GPX points loaded from file. Exiting.")
+        sys.exit(1)
+
+    # Calculate minimum original GPX elevation
+    valid_elevations = [p['ele'] for p in gpx_points if p['ele'] is not None]
+    if not valid_elevations:
+        print("Warning: No elevation data found in GPX points. Assuming minimum elevation of 0m for base thickness calculation.")
+        min_original_gpx_elevation_m = 0.0
+    else:
+        min_original_gpx_elevation_m = min(valid_elevations)
+        print(f"Minimum original GPX elevation found: {min_original_gpx_elevation_m:.2f}m")
+
+    # Calculate effective base thickness
+    # args.base_thickness is in model units
+    # min_original_gpx_elevation_m is in meters
+    # args.z_scale is model units per real-world meter
+
+    if args.force_absolute_base_thickness:
+        effective_base_thickness = args.base_thickness
+        print(f"Using absolute base thickness as specified: {effective_base_thickness:.2f} model units (due to --force_absolute_base_thickness)")
+    else:
+        additional_base_due_to_altitude_scaled = min_original_gpx_elevation_m * args.z_scale
+        effective_base_thickness = args.base_thickness + additional_base_due_to_altitude_scaled
+        print(f"User-specified base thickness component: {args.base_thickness} model units")
+        if additional_base_due_to_altitude_scaled != 0:
+            print(f"Additional base thickness due to min altitude ({min_original_gpx_elevation_m:.2f}m * z_scale {args.z_scale}): {additional_base_due_to_altitude_scaled:.2f} model units")
+        print(f"Total effective base thickness for STL: {effective_base_thickness:.2f} model units")
+
+    # 2. Calculate bounding box using the loaded GPX points.
+    print("Calculating bounding box based on GPX track extent.") # Simplified message
+    bounds = calculate_bounding_box(gpx_points, args.x_offset_deg, args.y_offset_deg) # Uses gpx_points directly
+
+    # 3. Download heightmap
+    heightmap_to_process_path = heightmap_target_path
+    if args.force_download_heightmap or not os.path.exists(heightmap_target_path):
+        heightmap_to_process_path = download_heightmap(bounds, output_path=heightmap_target_path)
+    else:
+        print(f"Using existing heightmap file: {heightmap_target_path}")
+
+    # 4. Process heightmap (load, apply z_scale)
+    heightmap_data_scaled, img_size = process_heightmap(heightmap_to_process_path, args.z_scale)
+
+    # Apply resolution scaling if factor > 1.0
+    if args.resolution_factor > 1.0:
+        original_width, original_height = img_size
+        new_width = int(original_width * args.resolution_factor)
+        new_height = int(original_height * args.resolution_factor)
+        print(f"Upscaling heightmap from {original_width}x{original_height} to {new_width}x{new_height} (factor: {args.resolution_factor})")
+
+        # Convert numpy array to PIL Image
+        img = Image.fromarray(heightmap_data_scaled)
+        # Resize (upsample)
+        img_resampled = img.resize((new_width, new_height), Image.BICUBIC)
+        # Convert back to numpy array
+        heightmap_data_scaled = np.array(img_resampled)
+        img_size = (new_width, new_height) # Update img_size for subsequent functions
+        print(f"Heightmap upscaled. New shape: {heightmap_data_scaled.shape}, new img_size: {img_size}")
+    elif args.resolution_factor < 1.0 and args.resolution_factor > 0:
+        original_width, original_height = img_size
+        new_width = int(original_width * args.resolution_factor)
+        new_height = int(original_height * args.resolution_factor)
+        if new_width < 2 or new_height < 2: # Ensure dimensions are at least 2x2
+            print(f"Warning: Resolution factor {args.resolution_factor} results in too small dimensions ({new_width}x{new_height}). Minimum is 2x2. Clamping to 2x2 or original if smaller.")
+            new_width = max(2, new_width)
+            new_height = max(2, new_height)
+            if new_width >= original_width or new_height >= original_height: # Avoid upscaling if clamped result is larger
+                print("Clamped dimensions are not smaller than original. Skipping downscaling.")
+            else:
+                print(f"Downscaling heightmap from {original_width}x{original_height} to {new_width}x{new_height} (factor: {args.resolution_factor})")
+                img = Image.fromarray(heightmap_data_scaled)
+                img_resampled = img.resize((new_width, new_height), Image.LANCZOS) # Use LANCZOS for downscaling
+                heightmap_data_scaled = np.array(img_resampled)
+                img_size = (new_width, new_height)
+                print(f"Heightmap downscaled. New shape: {heightmap_data_scaled.shape}, new img_size: {img_size}")
+        else:
+            print(f"Downscaling heightmap from {original_width}x{original_height} to {new_width}x{new_height} (factor: {args.resolution_factor})")
+            img = Image.fromarray(heightmap_data_scaled)
+            img_resampled = img.resize((new_width, new_height), Image.LANCZOS) # Use LANCZOS for downscaling
+            heightmap_data_scaled = np.array(img_resampled)
+            img_size = (new_width, new_height)
+            print(f"Heightmap downscaled. New shape: {heightmap_data_scaled.shape}, new img_size: {img_size}")
+
+
+    # 5. Emboss track
+    # Uses gpx_points directly
+    if args.z_depth != 0 and args.stroke_size_px > 0:
+        embossed_heightmap_data = emboss_track(
+            heightmap_data_scaled,
+            gpx_points,
+            bounds,
+            img_size,
+            args.z_depth,
+            args.stroke_size_px
+        )
+    else:
+        print("Skipping track embossing due to z_depth or stroke_size_px settings.")
+        embossed_heightmap_data = heightmap_data_scaled
+
+    # 6. Create STL
+    # Calculate the real-world size (in meters) of each pixel in the heightmap
+    meters_per_pixel_x, meters_per_pixel_y = calculate_meters_per_pixel(bounds, *img_size)
+
+    create_stl_from_heightmap(
+        embossed_heightmap_data,
+        args.output_stl,
+        args.xy_scale,
+        effective_base_thickness, # Use the calculated effective_base_thickness
+        meters_per_pixel_x,
+        meters_per_pixel_y
+    )
+
+    print("STL model generation process complete.")
+
+if __name__ == "__main__":
+    main()
